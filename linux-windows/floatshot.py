@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (QApplication, QColorDialog, QDialog, QDialogButto
                                QLabel, QMenu, QMessageBox, QPlainTextEdit, QSystemTrayIcon,
                                QToolButton, QVBoxLayout, QWidget)
 
-VERSION = "1.10.2"
+VERSION = "1.10.3"
 ASSETS = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
 
 
@@ -297,7 +297,7 @@ class Canvas(QWidget):
                 return
             if self.mode == "blur":
                 self.items.append(("blur", self.current.boundingRect()))
-            else:
+            elif self.current.elementCount() > 1:  # a click without a drag draws nothing
                 self.items.append(("stroke", self.current, QColor(self.pen_color()), self.pen_width()))
             self.current = None
             self.update()

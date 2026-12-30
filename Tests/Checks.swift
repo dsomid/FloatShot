@@ -10,14 +10,14 @@ func check(_ ok: Bool, _ what: String) {
 }
 
 @MainActor
-func picture(_ width: Int, _ height: Int, lines: [(String, CGFloat)] = []) -> CGImage {
+func picture(_ width: Int, _ height: Int, lines: [(String, CGFloat)] = [], fontSize: CGFloat = 48) -> CGImage {
     let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                             space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
     context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
     context.fill(CGRect(x: 0, y: 0, width: width, height: height))
     NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
     for (text, y) in lines {
-        (text as NSString).draw(at: NSPoint(x: 40, y: y), withAttributes: [.font: NSFont.boldSystemFont(ofSize: 48), .foregroundColor: NSColor.black])
+        (text as NSString).draw(at: NSPoint(x: 40, y: y), withAttributes: [.font: NSFont.boldSystemFont(ofSize: fontSize), .foregroundColor: NSColor.black])
     }
     NSGraphicsContext.current = nil
     return context.makeImage()!
@@ -54,7 +54,10 @@ enum Checks {
 
         let image = picture(1200, 600, lines: [("VISIBLE WORDS", 420), ("SECRET 4821", 120)])
         let panel = FloatingPanel(image: image, scale: 2, origin: .zero), view = shot(in: panel)
+        let start = Date()
         check(try await read(view.redacted(image)).contains("4821"), "text is read before blurring")
+        // This program is new to macOS on every run, just like the app after an update.
+        check(Date().timeIntervalSince(start) < 5, "the first text recognition is quick (\(String(format: "%.1f", Date().timeIntervalSince(start))) s)")
         view.mode = .blur
         drag(view, from: NSPoint(x: 5, y: 45), to: NSPoint(x: 400, y: 110))
         let hidden = try await read(view.redacted(image))
@@ -68,6 +71,20 @@ enum Checks {
         drag(view, from: NSPoint(x: 300, y: 150), to: NSPoint(x: 500, y: 150))
         let ink = panel.annotatedImage()!.colorAt(x: 800, y: 300)!
         check(ink.redComponent > 0.8 && ink.greenComponent < 0.5, "drawings are saved in the right place")
+
+        let ownWindow = shot(in: FloatingPanel(image: image, scale: 2, origin: .zero))
+        ownWindow.mode = .blur
+        drag(ownWindow, from: NSPoint(x: 5, y: 45), to: NSPoint(x: 400, y: 110))
+        ownWindow.mode = .draw
+        let click = NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                       windowNumber: ownWindow.window!.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        ownWindow.mouseDown(with: click)
+        ownWindow.mouseUp(with: click)
+        ownWindow.undo()
+        check(ownWindow.redacted(image) === image, "a click without a drag is not an undo step")
+
+        let screen = picture(3600, 2200, lines: [("SMALL WORDS 77", 2100)], fontSize: 26)
+        check(try await read(screen).contains("77"), "small text on a large, empty screen is found")
 
         view.mode = .text
         drag(view, from: NSPoint(x: 50, y: 20), to: NSPoint(x: 50, y: 20))

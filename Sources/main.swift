@@ -4,7 +4,6 @@ import Carbon.HIToolbox
 import ScreenCaptureKit
 import ServiceManagement
 import UniformTypeIdentifiers
-import Vision
 import VisionKit
 
 // MARK: - App entry
@@ -903,18 +902,36 @@ final class RecordingFrameView: NSView {
 // MARK: - OCR
 
 enum OCR {
+    /// Uses Live Text, as Select Text does. Calling Vision directly makes macOS compile the text model again
+    /// for every new build of the app, which kept the first OCR waiting for 25 seconds or more.
     static func recognize(_ image: CGImage, completion: @escaping (Result<String, Error>) -> Void) {
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = true
-        request.automaticallyDetectsLanguage = true
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result {
-                try VNImageRequestHandler(cgImage: image).perform([request])
-                return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+        Task { @MainActor in
+            do {
+                var text = try await read(image)
+                // Large images are scaled down first, so small text on a mostly empty screen can be missed.
+                // shortcut: words on a cut are split; overlap the parts if that turns out to matter.
+                let columns = (image.width + 2399) / 2400, rows = (image.height + 1499) / 1500
+                if text.isEmpty, columns * rows > 1 {
+                    var parts: [String] = []
+                    for row in 0..<rows {
+                        for column in 0..<columns {
+                            let left = column * image.width / columns, top = row * image.height / rows
+                            let part = CGRect(x: left, y: top, width: (column + 1) * image.width / columns - left,
+                                              height: (row + 1) * image.height / rows - top)
+                            if let crop = image.cropping(to: part) { parts.append(try await read(crop)) }
+                        }
+                    }
+                    text = parts.filter { !$0.isEmpty }.joined(separator: "\n")
+                }
+                completion(.success(text))
+            } catch {
+                completion(.failure(error))
             }
-            DispatchQueue.main.async { completion(result) }
         }
+    }
+
+    private static func read(_ image: CGImage) async throws -> String {
+        try await ImageAnalyzer().analyze(image, orientation: .up, configuration: ImageAnalyzer.Configuration([.text])).transcript
     }
 }
 
@@ -1453,6 +1470,8 @@ final class ShotView: NSView, NSTextFieldDelegate {
     override func mouseUp(with event: NSEvent) {
         shapeStart = nil
         guard mode != .move, mode != .text, let path = currentPath else { return }
+        // A click without a drag draws nothing, so Undo shouldn't have to remove it.
+        guard path.elementCount > 1 else { currentPath = nil; return }
         items.append(mode == .blur ? .blur(path.bounds) : .stroke(path, currentColor))
         currentPath = nil
         needsDisplay = true

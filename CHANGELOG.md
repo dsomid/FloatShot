@@ -2,6 +2,13 @@
 
 All notable changes to FloatShot. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.10.3] - 2026-12-30
+
+### Fixed
+- **Copy Text and the OCR button work right away.** After every update, the first text recognition took 25 seconds or more, so it seemed to do nothing. (macOS)
+- Small text on a large, mostly empty screenshot is now found. (macOS)
+- A click without a drag in Draw or Highlight no longer counts as an undo step.
+
 ## [1.10.2] - 2026-12-25
 
 ### Security
