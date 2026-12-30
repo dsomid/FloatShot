@@ -22,6 +22,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var overlays: [SelectionWindow] = []
     var panels: [FloatingPanel] = []
     private var recorder: ScreenRecorder?
+    private var starting: Task<Void, Never>?
+    private var stopping: Task<Void, Never>?
     private var recordingIndicator: RecordingIndicator?
     private var actionItems: [HotkeyAction: NSMenuItem] = [:]
     private var loginItem: NSMenuItem!
@@ -158,17 +160,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startRecording(rect: CGRect?, screen: NSScreen) {
+        guard recorder == nil else { return } // another recording can start while a region is being chosen
         let recorder = ScreenRecorder()
         self.recorder = recorder
         updateRecordingUI()
         let indicator = RecordingIndicator(region: rect ?? screen.frame, fullScreen: rect == nil, screen: screen)
         indicator.onStop = { [weak self] in self?.stopRecording() }
         recordingIndicator = indicator
-        Task { @MainActor in
+        recorder.onInterrupted = { [weak self, weak recorder] in
+            if let self, self.recorder === recorder { self.stopRecording() }
+        }
+        starting = Task { @MainActor in
             do {
                 try await recorder.start(globalRect: rect, on: screen, excluding: indicator.windowNumbers)
-                indicator.startTimer()
+                if self.recorder === recorder { indicator.startTimer() }
             } catch {
+                guard self.recorder === recorder else { return } // already stopped, which reports it
                 self.recorder = nil
                 self.recordingIndicator?.close()
                 self.recordingIndicator = nil
@@ -184,14 +191,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         recordingIndicator?.close()
         recordingIndicator = nil
         updateRecordingUI()
-        Task { @MainActor in
+        let starting = starting
+        stopping = Task { @MainActor in
+            await starting?.value // stopping a recording that is still starting would leave it running unseen
             do {
                 let url = try await recorder.stop()
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             } catch {
                 NSAlert(error: error).runModal()
             }
+            stopping = nil
         }
+    }
+
+    // A video can only be played once it's finished, so quitting waits for that.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        stopRecording()
+        guard let stopping else { return .terminateNow }
+        Task { @MainActor in
+            await stopping.value
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     // Registers FloatShot as a login item, shown in System Settings → General → Login Items.
@@ -568,6 +589,7 @@ final class SelectionView: NSView {
     var selection: CGRect? {
         guard let s = start, let c = current else { return nil }
         return CGRect(x: min(s.x, c.x), y: min(s.y, c.y), width: abs(s.x - c.x), height: abs(s.y - c.y)).integral
+            .intersection(bounds) // a drag can end on another screen
     }
 
     override var acceptsFirstResponder: Bool { true }
@@ -608,7 +630,7 @@ enum ScreenCapturer {
     static func capture(globalRect: CGRect, on screen: NSScreen) async throws -> CGImage {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
-        guard let display = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
+        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
             throw CaptureError.noDisplay
         }
         // Capture exactly what's on screen, including pinned screenshots, so a shot can be re-captured.
@@ -631,7 +653,9 @@ enum ScreenCapturer {
 
 // MARK: - Screen recording
 
-final class ScreenRecorder: NSObject, SCStreamOutput {
+final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
+    /// Called on the main thread when recording ended by itself: display gone, disk full, stopped by macOS.
+    var onInterrupted: (() -> Void)?
     enum RecordError: LocalizedError {
         case noDisplay, noFrames
         var errorDescription: String? {
@@ -646,6 +670,7 @@ final class ScreenRecorder: NSObject, SCStreamOutput {
     private var writer: AVAssetWriter?
     private var input: AVAssetWriterInput?
     private var sessionStarted = false
+    private var lastFrame: CMSampleBuffer?
     private let queue = DispatchQueue(label: "FloatShot.recorder")
     private(set) var url: URL!
 
@@ -677,9 +702,26 @@ final class ScreenRecorder: NSObject, SCStreamOutput {
         let movies = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask)[0]
         let stamp = DateFormatter()
         stamp.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
-        url = movies.appendingPathComponent("FloatShot Recording \(stamp.string(from: Date())).mov")
+        let url = movies.appendingPathComponent("FloatShot Recording \(stamp.string(from: Date())).mov")
 
+        try prepareWriter(url: url, width: width, height: height)
+
+        do {
+            let stream = SCStream(filter: filter, configuration: config, delegate: self)
+            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+            try await stream.startCapture()
+            self.stream = stream
+        } catch {
+            writer?.cancelWriting() // also removes the empty file
+            throw error
+        }
+    }
+
+    func prepareWriter(url: URL, width: Int, height: Int) throws {
+        self.url = url
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        // Saves in pieces, so after a crash or power cut all but the last seconds still play.
+        writer.movieFragmentInterval = CMTime(value: 10, timescale: 1)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: width,
@@ -687,27 +729,42 @@ final class ScreenRecorder: NSObject, SCStreamOutput {
         ])
         input.expectsMediaDataInRealTime = true
         writer.add(input)
-        writer.startWriting()
+        guard writer.startWriting() else { throw writer.error ?? RecordError.noFrames }
         self.writer = writer
         self.input = input
-
-        let stream = SCStream(filter: filter, configuration: config, delegate: nil)
-        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        try await stream.startCapture()
-        self.stream = stream
     }
 
     func stop() async throws -> URL {
+        let end = CMClockGetTime(CMClockGetHostTimeClock())
         try? await stream?.stopCapture()
         stream = nil
-        guard let writer, let input else { throw RecordError.noFrames }
-        // Drain any frames still being appended on the capture queue.
-        let started = queue.sync { sessionStarted }
+        guard let writer else { throw RecordError.noFrames }
+        // Runs after any frame still being added on the capture queue; later ones are ignored.
+        let started = queue.sync { () -> Bool in
+            if let input, sessionStarted, writer.status == .writing {
+                // Frames only arrive when the screen changes, so repeat the last one to keep the full length.
+                if let lastFrame, input.isReadyForMoreMediaData, end > lastFrame.presentationTimeStamp {
+                    var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: end, decodeTimeStamp: .invalid)
+                    var copy: CMSampleBuffer?
+                    CMSampleBufferCreateCopyWithNewTiming(allocator: nil, sampleBuffer: lastFrame, sampleTimingEntryCount: 1,
+                                                          sampleTimingArray: &timing, sampleBufferOut: &copy)
+                    if let copy { input.append(copy) }
+                }
+                input.markAsFinished()
+                writer.endSession(atSourceTime: end) // or the last frame would last as long as the one before
+            }
+            input = nil
+            lastFrame = nil
+            return sessionStarted
+        }
         guard started else { writer.cancelWriting(); throw RecordError.noFrames }
-        input.markAsFinished()
-        await writer.finishWriting()
+        if writer.status == .writing { await writer.finishWriting() }
         if let error = writer.error { throw error }
         return url
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        DispatchQueue.main.async { self.onInterrupted?() }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -715,11 +772,21 @@ final class ScreenRecorder: NSObject, SCStreamOutput {
         // Skip idle/blank frames; only complete frames carry new pixels.
         guard let info = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let raw = info.first?[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete else { return }
+        add(buffer, to: input, of: writer)
+    }
+
+    private func add(_ buffer: CMSampleBuffer, to input: AVAssetWriterInput, of writer: AVAssetWriter) {
         if !sessionStarted {
             writer.startSession(atSourceTime: buffer.presentationTimeStamp)
             sessionStarted = true
         }
-        if input.isReadyForMoreMediaData { input.append(buffer) }
+        guard input.isReadyForMoreMediaData else { return }
+        if input.append(buffer) {
+            lastFrame = buffer
+        } else {
+            self.input = nil // the disk is full, for example; stopping reports the reason
+            DispatchQueue.main.async { self.onInterrupted?() }
+        }
     }
 }
 
@@ -836,19 +903,17 @@ final class RecordingFrameView: NSView {
 // MARK: - OCR
 
 enum OCR {
-    static func recognize(_ image: CGImage, completion: @escaping (String) -> Void) {
-        let request = VNRecognizeTextRequest { request, error in
-            let lines = (request.results as? [VNRecognizedTextObservation] ?? [])
-                .compactMap { $0.topCandidates(1).first?.string }
-            let text = error.map { "OCR failed: \($0.localizedDescription)" } ?? lines.joined(separator: "\n")
-            DispatchQueue.main.async { completion(text) }
-        }
+    static func recognize(_ image: CGImage, completion: @escaping (Result<String, Error>) -> Void) {
+        let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
         request.automaticallyDetectsLanguage = true
         DispatchQueue.global(qos: .userInitiated).async {
-            do { try VNImageRequestHandler(cgImage: image).perform([request]) }
-            catch { DispatchQueue.main.async { completion("OCR failed: \(error.localizedDescription)") } }
+            let result = Result {
+                try VNImageRequestHandler(cgImage: image).perform([request])
+                return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+            }
+            DispatchQueue.main.async { completion(result) }
         }
     }
 }
@@ -866,21 +931,26 @@ final class FloatingPanel: NSPanel, NSWindowDelegate {
     private let ocrText = NSTextView()
     private let image: CGImage
     private var ocrResult: String?
+    private var revision = 0 // goes up when blurred areas change, which changes the text that may be read
     private let toolbarHeight: CGFloat = 34
     private let ocrWidth: CGFloat = 260
     private var imageSize: NSSize
+    private let maxImageHeight: CGFloat
     private static let minImageWidth: CGFloat = 470
 
     init(image: CGImage, scale: CGFloat, origin: CGPoint) {
         self.image = image
         let natural = NSSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
         // Small captures are shown a little larger so the toolbar fits; the aspect ratio never changes.
-        let grow = max(1, FloatingPanel.minImageWidth / natural.width)
+        // Tall, narrow ones would become higher than the screen, so those get empty space beside them.
+        let visible = (NSScreen.screens.first { $0.frame.contains(origin) } ?? NSScreen.main)?.visibleFrame.height ?? 800
+        maxImageHeight = max(natural.height, visible - toolbarHeight)
+        let grow = max(1, min(FloatingPanel.minImageWidth / natural.width, maxImageHeight / natural.height))
         let size = NSSize(width: natural.width * grow, height: natural.height * grow)
         imageSize = size
         shotView = ShotView(image: NSImage(cgImage: image, size: natural))
 
-        let frame = NSRect(x: origin.x, y: origin.y - toolbarHeight, width: size.width, height: size.height + toolbarHeight)
+        let frame = NSRect(x: origin.x, y: origin.y - toolbarHeight, width: max(size.width, FloatingPanel.minImageWidth), height: size.height + toolbarHeight)
         super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel, .resizable], backing: .buffered, defer: false)
         level = .floating
         isFloatingPanel = true
@@ -891,6 +961,7 @@ final class FloatingPanel: NSPanel, NSWindowDelegate {
         backgroundColor = .windowBackgroundColor
         isReleasedWhenClosed = false
         delegate = self
+        shotView.onBlurChange = { [weak self] in self?.blurChanged() }
         buildUI()
     }
 
@@ -923,7 +994,11 @@ final class FloatingPanel: NSPanel, NSWindowDelegate {
         let side = ocrScroll.isHidden ? 0 : ocrWidth
         let imageHeight = size.height - toolbarHeight
         bar.frame = NSRect(x: 0, y: imageHeight, width: size.width, height: toolbarHeight)
-        shotView.frame = NSRect(x: 0, y: 0, width: size.width - side, height: imageHeight)
+        let room = size.width - side
+        let imageWidth = imageHeight * shotView.imageAspect
+        // Heights are rounded, so a point of difference still means it fills the window.
+        let fitted = imageWidth < room - 2 * max(1, shotView.imageAspect) ? imageWidth : room
+        shotView.frame = NSRect(x: ((room - fitted) / 2).rounded(), y: 0, width: fitted, height: imageHeight)
         textOverlay.frame = shotView.frame
         ocrScroll.frame = NSRect(x: size.width - side, y: 0, width: ocrWidth, height: imageHeight)
     }
@@ -931,9 +1006,9 @@ final class FloatingPanel: NSPanel, NSWindowDelegate {
     // Resizing keeps the screenshot's proportions so it always fills the window.
     func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
         let side = ocrScroll.isHidden ? 0 : ocrWidth
-        let imageWidth = max(frameSize.width - side, FloatingPanel.minImageWidth)
         let aspect = shotView.imageAspect
-        return NSSize(width: imageWidth + side, height: (imageWidth / aspect).rounded() + toolbarHeight)
+        let imageWidth = max(min(frameSize.width - side, maxImageHeight * aspect), FloatingPanel.minImageWidth)
+        return NSSize(width: imageWidth + side, height: min(imageWidth / aspect, maxImageHeight).rounded() + toolbarHeight)
     }
 
     // The only way a shot goes away is "Delete" from the right-click menu.
@@ -986,27 +1061,42 @@ final class FloatingPanel: NSPanel, NSWindowDelegate {
     override func orderOut(_ sender: Any?) { if allowClose { super.orderOut(sender) } }
     override func miniaturize(_ sender: Any?) {}
 
-    private func withRecognizedText(_ use: @escaping (String) -> Void) {
-        if let ocrResult { use(ocrResult); return }
-        OCR.recognize(image) { [weak self] text in
-            self?.ocrResult = text
-            use(text)
+    /// Reads the text from the screenshot without the blurred areas, so what's hidden never leaves it.
+    private func withRecognizedText(_ use: @escaping (Result<String, Error>) -> Void) {
+        if let ocrResult { use(.success(ocrResult)); return }
+        let started = revision
+        OCR.recognize(shotView.redacted(image)) { [weak self] result in
+            guard let self else { use(result); return }
+            guard self.revision == started else { self.withRecognizedText(use); return }
+            if case let .success(text) = result { self.ocrResult = text }
+            use(result)
         }
     }
 
+    private func blurChanged() {
+        revision += 1
+        ocrResult = nil
+        textAnalysis = nil
+        textOverlay.analysis = nil
+        if !textOverlay.isHidden { analyzeText() }
+        if !ocrScroll.isHidden { showRecognizedText() }
+    }
+
     @objc private func copyTextFromImage() {
-        withRecognizedText { text in
+        withRecognizedText { result in
+            // Nothing found or failed: keep what's on the clipboard.
+            guard case let .success(text) = result, !text.isEmpty else { NSSound.beep(); return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
         }
     }
 
     @objc private func airDropText() {
-        withRecognizedText { text in
+        withRecognizedText { result in
             // AirDrop rejects bare strings, so send the text as a .txt file.
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("FloatShot Text \(Int(Date().timeIntervalSince1970)).txt")
-            guard !text.isEmpty, (try? text.write(to: url, atomically: true, encoding: .utf8)) != nil,
+            guard case let .success(text) = result, !text.isEmpty, (try? text.write(to: url, atomically: true, encoding: .utf8)) != nil,
                   let service = NSSharingService(named: .sendViaAirDrop) else { NSSound.beep(); return }
             NSApp.activate(ignoringOtherApps: true)
             service.perform(withItems: [url])
@@ -1038,10 +1128,16 @@ final class FloatingPanel: NSPanel, NSWindowDelegate {
         }
     }
 
-    private func annotatedImage() -> NSBitmapImageRep? {
-        guard let rep = shotView.bitmapImageRepForCachingDisplay(in: shotView.bounds) else { return nil }
-        shotView.cacheDisplay(in: shotView.bounds, to: rep)
-        return rep
+    /// The screenshot with drawings and notes, at the resolution it was captured in, whatever the window's size.
+    func annotatedImage() -> NSBitmapImageRep? {
+        makeFirstResponder(shotView) // finishes a note that is being typed
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: image.width, pixelsHigh: image.height, bitsPerSample: 8,
+                                         samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                         bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
+        let tagged = image.colorSpace.flatMap { NSColorSpace(cgColorSpace: $0) }.flatMap { rep.retagging(with: $0) } ?? rep
+        tagged.size = shotView.bounds.size
+        shotView.cacheDisplay(in: shotView.bounds, to: tagged)
+        return tagged
     }
 
     private func buildUI() {
@@ -1137,10 +1233,12 @@ final class FloatingPanel: NSPanel, NSWindowDelegate {
     }
     private func analyzeText() {
         guard textAnalysis == nil else { return }
+        let started = revision, image = shotView.redacted(image)
         Task { @MainActor in
             do {
                 let analysis = try await ImageAnalyzer().analyze(image, orientation: .up,
                                                                  configuration: ImageAnalyzer.Configuration([.text]))
+                guard revision == started else { return }
                 textAnalysis = analysis
                 textOverlay.analysis = analysis
             } catch {
@@ -1170,13 +1268,15 @@ final class FloatingPanel: NSPanel, NSWindowDelegate {
         layoutContent()
         if showing { return }
         ocrText.frame = NSRect(origin: .zero, size: ocrScroll.contentSize)
-        if let ocrResult {
-            ocrText.string = ocrResult
-        } else {
-            ocrText.string = "Recognizing text…"
-            OCR.recognize(image) { [weak self] text in
-                self?.ocrResult = text
-                self?.ocrText.string = text.isEmpty ? "(No text found)" : text
+        showRecognizedText()
+    }
+
+    private func showRecognizedText() {
+        ocrText.string = "Recognizing text…"
+        withRecognizedText { [weak self] result in
+            switch result {
+            case let .success(text): self?.ocrText.string = text.isEmpty ? "(No text found)" : text
+            case let .failure(error): self?.ocrText.string = "OCR failed: \(error.localizedDescription)"
             }
         }
     }
@@ -1190,7 +1290,8 @@ final class ToolbarView: NSStackView {
 
 // MARK: - Image + annotation view
 
-final class ShotView: NSView {
+final class ShotView: NSView, NSTextFieldDelegate {
+    var onBlurChange: (() -> Void)?
     enum Mode { case move, draw, highlight, arrow, oval, rectangle, blur, text }
     private enum Item { case stroke(NSBezierPath, NSColor), blur(NSRect), note(NSTextField) }
     private static let highlightColor = NSColor.systemYellow.withAlphaComponent(0.4)
@@ -1204,15 +1305,50 @@ final class ShotView: NSView {
     private var currentColor: NSColor { mode == .highlight ? Self.highlightColor : inkColor }
 
     // A low-resolution copy of the screenshot; drawn without smoothing it looks pixelated.
+    // Made pixel by pixel: on a Retina screen lockFocus would give blocks of half the size, which hide less.
     private lazy var pixelated: NSImage = {
         let block: CGFloat = 12
         let small = NSSize(width: max(1, (image.size.width / block).rounded()), height: max(1, (image.size.height / block).rounded()))
-        let out = NSImage(size: small)
-        out.lockFocus()
-        image.draw(in: NSRect(origin: .zero, size: small))
-        out.unlockFocus()
-        return out
+        guard let context = CGContext(data: nil, width: Int(small.width), height: Int(small.height), bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let source = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return NSImage(size: small) }
+        context.interpolationQuality = .high
+        context.draw(source, in: CGRect(origin: .zero, size: small))
+        return context.makeImage().map { NSImage(cgImage: $0, size: small) } ?? NSImage(size: small)
     }()
+
+    /// The screenshot with only the blurred areas applied.
+    func redacted(_ original: CGImage) -> CGImage {
+        guard items.contains(where: { if case .blur = $0 { return true } else { return false } }) else { return original }
+        let size = CGSize(width: original.width, height: original.height)
+        guard let context = CGContext(data: nil, width: original.width, height: original.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return pixel }
+        context.draw(original, in: CGRect(origin: .zero, size: size))
+        context.scaleBy(x: size.width / bounds.width, y: size.height / bounds.height)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        drawBlurs()
+        NSGraphicsContext.restoreGraphicsState()
+        return context.makeImage() ?? pixel
+    }
+
+    /// Shown instead of the screenshot if hiding failed: rather no text than hidden text.
+    private var pixel: CGImage {
+        let context = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+        return context.makeImage()!
+    }
+
+    // Blurred areas show a coarse pixelated copy of the screenshot, clipped to each rect.
+    private func drawBlurs() {
+        for case let .blur(rect) in items {
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(rect: rect).addClip()
+            NSGraphicsContext.current?.imageInterpolation = .none
+            pixelated.draw(in: bounds)
+            NSGraphicsContext.restoreGraphicsState()
+        }
+    }
 
     // Arrow, circle or square between two points. Shift makes a perfect circle/square.
     private func shapePath(from a: NSPoint, to b: NSPoint, shift: Bool) -> NSBezierPath {
@@ -1268,14 +1404,7 @@ final class ShotView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         image.draw(in: bounds)
-        // Blurred areas show a coarse pixelated copy of the screenshot, clipped to each rect.
-        for case let .blur(rect) in items {
-            NSGraphicsContext.saveGraphicsState()
-            NSBezierPath(rect: rect).addClip()
-            NSGraphicsContext.current?.imageInterpolation = .none
-            pixelated.draw(in: bounds)
-            NSGraphicsContext.restoreGraphicsState()
-        }
+        drawBlurs()
         for case let .stroke(path, color) in items { color.setStroke(); path.stroke() }
         if let currentPath {
             if mode == .blur {
@@ -1327,11 +1456,13 @@ final class ShotView: NSView {
         items.append(mode == .blur ? .blur(path.bounds) : .stroke(path, currentColor))
         currentPath = nil
         needsDisplay = true
+        if mode == .blur { onBlurChange?() }
     }
 
     private func addNote(at p: NSPoint) {
         window?.makeKey()
         let field = NSTextField(string: "")
+        field.delegate = self
         field.placeholderString = "Type a note…"
         field.isBordered = false
         field.drawsBackground = false
@@ -1350,5 +1481,14 @@ final class ShotView: NSView {
         guard let last = items.popLast() else { return }
         if case let .note(field) = last { field.removeFromSuperview() }
         needsDisplay = true
+        if case .blur = last { onBlurChange?() }
+    }
+
+    // A note left empty would show its placeholder in the copied or saved image.
+    func controlTextDidEndEditing(_ notification: Notification) {
+        guard let field = notification.object as? NSTextField, field.stringValue.isEmpty else { return }
+        items.removeAll { if case let .note(note) = $0 { return note === field } else { return false } }
+        field.isHidden = true
+        DispatchQueue.main.async { field.removeFromSuperview() }
     }
 }

@@ -2,6 +2,26 @@
 
 All notable changes to FloatShot. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.10.2] - 2026-12-25
+
+### Security
+- **Blurred text can no longer be read back.** Copy Text, AirDrop Text, the OCR panel and Select Text used the original screenshot, so they still returned text hidden with the Blur tool. They now read the blurred version.
+- Blurred areas are as coarse on high-resolution screens as on normal ones; they used to be finer there and hid less.
+
+### Fixed
+- Quitting while recording now finishes the video first instead of losing it.
+- Stopping a recording right after starting it no longer leaves it running unseen, and a second recording can't replace one that is running.
+- A recording that fails, for example on a full disk, now shows the reason.
+- When macOS ends a recording itself, FloatShot stops and saves it. (macOS)
+- Recordings keep their full length when nothing changes on the screen. (macOS)
+- Copied and saved images have the resolution of the capture, whatever the window's size, and empty notes are left out. (macOS)
+- Tall, narrow captures no longer open in a window higher than the screen. (macOS)
+- A failed text recognition no longer replaces what's on the clipboard.
+- Captures and recordings on a second, scaled screen use the right area. (Windows/Linux)
+- Recordings on a slow computer no longer play too fast. (Windows/Linux)
+- Save adds `.png` when it's missing and tells you when saving failed. (Windows/Linux)
+- Single letters can no longer be set as a shortcut. (Windows/Linux)
+
 ## [1.10.1] - 2026-10-28
 
 ### Added

@@ -21,23 +21,34 @@ from PySide6.QtWidgets import (QApplication, QColorDialog, QDialog, QDialogButto
                                QLabel, QMenu, QMessageBox, QPlainTextEdit, QSystemTrayIcon,
                                QToolButton, QVBoxLayout, QWidget)
 
-VERSION = "1.10.1"
+VERSION = "1.10.2"
 ASSETS = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
 
 
 # MARK: - Capture
 
+def pixel_box(rect: QRect, screen) -> dict:
+    """Turns Qt coordinates into screen pixels. Qt scales sizes per screen, but not a screen's own position."""
+    ratio, origin = screen.devicePixelRatio(), screen.geometry().topLeft()
+    return {"left": origin.x() + int((rect.x() - origin.x()) * ratio),
+            "top": origin.y() + int((rect.y() - origin.y()) * ratio),
+            "width": int(rect.width() * ratio), "height": int(rect.height() * ratio)}
+
+
 def grab(rect: QRect) -> QImage:
     """Grabs a rect given in Qt logical (device-independent) coordinates."""
     screen = QGuiApplication.screenAt(rect.center()) or QGuiApplication.primaryScreen()
     ratio = screen.devicePixelRatio()
-    box = {"left": int(rect.x() * ratio), "top": int(rect.y() * ratio),
-           "width": int(rect.width() * ratio), "height": int(rect.height() * ratio)}
+    box = pixel_box(rect, screen)
     with mss.mss() as sct:
         shot = sct.grab(box)
-    img = QImage(shot.bgra, shot.width, shot.height, QImage.Format_ARGB32).copy()
+    img = QImage(shot.bgra, shot.width, shot.height, QImage.Format_RGB32).copy()  # the alpha byte isn't always filled in
     img.setDevicePixelRatio(ratio)
     return img
+
+
+class OcrError(Exception):
+    """OCR couldn't run; the message is for the user, never for the clipboard."""
 
 
 def ocr(image: QImage) -> str:
@@ -45,16 +56,18 @@ def ocr(image: QImage) -> str:
     try:
         import pytesseract
         from PIL import Image
-    except ImportError:
-        return "OCR needs the pytesseract and Pillow packages."
+    except ImportError as exc:
+        raise OcrError("OCR needs the pytesseract and Pillow packages.") from exc
     rgb = image.convertToFormat(QImage.Format_RGB888)
     arr = np.frombuffer(rgb.constBits(), np.uint8).reshape(rgb.height(), rgb.bytesPerLine())
     pil = Image.fromarray(arr[:, : rgb.width() * 3].reshape(rgb.height(), rgb.width(), 3))
     try:
         return pytesseract.image_to_string(pil).strip()
-    except pytesseract.TesseractNotFoundError:
-        return ("Tesseract isn't installed. Windows: install it from "
-                "https://github.com/UB-Mannheim/tesseract/wiki. Linux: sudo apt install tesseract-ocr")
+    except pytesseract.TesseractNotFoundError as exc:
+        raise OcrError("Tesseract isn't installed. Windows: install it from "
+                       "https://github.com/UB-Mannheim/tesseract/wiki. Linux: sudo apt install tesseract-ocr") from exc
+    except (pytesseract.TesseractError, OSError) as exc:
+        raise OcrError(f"OCR failed: {exc}") from exc
 
 
 # MARK: - Region selection overlay
@@ -173,20 +186,34 @@ class Canvas(QWidget):
         """A blocky copy of the screenshot used to hide blurred areas."""
         if self._pixelated is None:
             w, h = self.image.width(), self.image.height()
-            small = self.image.scaled(max(1, w // 12), max(1, h // 12), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            block = max(1, round(12 * self.image.devicePixelRatio()))  # equally coarse on high-DPI screens
+            small = self.image.scaled(max(1, w // block), max(1, h // block), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
             self._pixelated = small.scaled(w, h, Qt.IgnoreAspectRatio, Qt.FastTransformation)
             self._pixelated.setDevicePixelRatio(self.image.devicePixelRatio())
         return self._pixelated
 
+    def blurs(self) -> list:
+        return [item for item in self.items if item[0] == "blur"]
+
+    def _paint_image(self, p: QPainter):
+        p.drawImage(0, 0, self.image)
+        for item in self.blurs():
+            p.save()
+            p.setClipRect(item[1])
+            p.drawImage(0, 0, self.pixelated())
+            p.restore()
+
+    def redacted(self) -> QImage:
+        """The screenshot with only the blurred areas applied: what OCR may read."""
+        out = self.image.copy()
+        p = QPainter(out)
+        self._paint_image(p)
+        p.end()
+        return out
+
     def _paint(self, p: QPainter):
         p.setRenderHint(QPainter.Antialiasing)
-        p.drawImage(0, 0, self.image)
-        for item in self.items:
-            if item[0] == "blur":
-                p.save()
-                p.setClipRect(item[1])
-                p.drawImage(0, 0, self.pixelated())
-                p.restore()
+        self._paint_image(p)
         preview = []
         if self.current is not None:
             if self.mode in ("blur", "select"):
@@ -279,20 +306,20 @@ class Canvas(QWidget):
         """OCRs just the dragged area and copies the text."""
         from PySide6.QtWidgets import QToolTip
         ratio = self.image.devicePixelRatio()
-        crop = self.image.copy(QRect(int(rect.x() * ratio), int(rect.y() * ratio),
+        crop = self.redacted().copy(QRect(int(rect.x() * ratio), int(rect.y() * ratio),
                                      int(rect.width() * ratio), int(rect.height() * ratio)))
         if crop.isNull() or crop.width() < 4 or crop.height() < 4:
             return
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             text = ocr(crop)
+            msg = "Copied: " + (text if len(text) < 60 else text[:57] + "…") if text else "No text found there"
+        except OcrError as exc:
+            text, msg = "", str(exc)
         finally:
             QApplication.restoreOverrideCursor()
-        if text and not text.startswith(("Tesseract isn't", "OCR needs")):
+        if text:
             QGuiApplication.clipboard().setText(text)
-            msg = "Copied: " + (text if len(text) < 60 else text[:57] + "…")
-        else:
-            msg = text or "No text found there"
         QToolTip.showText(QCursor.pos(), msg, self)
 
     def undo(self):
@@ -309,6 +336,7 @@ class FloatingShot(QWidget):
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.image = image
         self.ocr_text = None
+        self.ocr_blurs = []
         self.canvas = Canvas(image)
 
         bar = QHBoxLayout()
@@ -392,23 +420,36 @@ class FloatingShot(QWidget):
     def copy_image(self):
         QGuiApplication.clipboard().setImage(self.canvas.render_image())
 
-    def with_text(self, use):
-        if self.ocr_text is None:
+    def text(self) -> str:
+        """The text in the screenshot, read again when the blurred areas changed."""
+        blurs = self.canvas.blurs()
+        if self.ocr_text is None or blurs != self.ocr_blurs:
             QApplication.setOverrideCursor(Qt.WaitCursor)
             try:
-                self.ocr_text = ocr(self.image)
+                self.ocr_text, self.ocr_blurs = ocr(self.canvas.redacted()), blurs
             finally:
                 QApplication.restoreOverrideCursor()
-        use(self.ocr_text)
+        return self.ocr_text
 
     def copy_text(self):
-        self.with_text(QGuiApplication.clipboard().setText)
+        try:
+            text = self.text()
+        except OcrError as exc:
+            QMessageBox.warning(self, "FloatShot", str(exc))
+            return
+        if text:
+            QGuiApplication.clipboard().setText(text)
+        else:
+            QMessageBox.information(self, "FloatShot", "No text found.")
 
     def toggle_ocr(self):
         if self.ocr_box.isVisible():
             self.ocr_box.hide()
         else:
-            self.with_text(lambda t: self.ocr_box.setPlainText(t or "(No text found)"))
+            try:
+                self.ocr_box.setPlainText(self.text() or "(No text found)")
+            except OcrError as exc:
+                self.ocr_box.setPlainText(str(exc))
             self.ocr_box.show()
         self.adjustSize()
 
@@ -417,7 +458,13 @@ class FloatingShot(QWidget):
         default = str(Path.home() / "Pictures" / f"FloatShot {datetime.now():%Y-%m-%d at %H.%M.%S}.png")
         path, _ = QFileDialog.getSaveFileName(self, "Save Image", default, "PNG (*.png)")
         if path:
-            self.canvas.render_image().save(path)
+            if not path.lower().endswith(".png"):
+                path += ".png"
+                if Path(path).exists() and QMessageBox.question(
+                        self, "FloatShot", f"{Path(path).name} already exists. Replace it?") != QMessageBox.Yes:
+                    return
+            if not self.canvas.render_image().save(path, "PNG"):
+                QMessageBox.warning(self, "FloatShot", f"Couldn't save {path}")
 
 
 # MARK: - Screen recording
@@ -426,32 +473,47 @@ class Recorder:
     """Grabs frames with mss on a thread and encodes them to MP4 with imageio-ffmpeg."""
 
     def __init__(self, rect: QRect | None):
-        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
-        rect = rect or screen.geometry()
-        ratio = screen.devicePixelRatio()
-        w, h = int(rect.width() * ratio) & ~1, int(rect.height() * ratio) & ~1  # H.264 needs even sizes
-        self.box = {"left": int(rect.x() * ratio), "top": int(rect.y() * ratio), "width": w, "height": h}
+        screen = QGuiApplication.screenAt(rect.center() if rect else QCursor.pos()) or QGuiApplication.primaryScreen()
+        self.box = pixel_box(rect or screen.geometry(), screen)
+        self.box["width"] &= ~1  # H.264 needs even sizes
+        self.box["height"] &= ~1
+        self.error = None
         videos = Path.home() / ("Videos" if (Path.home() / "Videos").exists() else "")
         self.path = videos / f"FloatShot Recording {datetime.now():%Y-%m-%d at %H.%M.%S}.mp4"
         self.stop_flag = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
-    def _run(self, fps=30):
+    def _run(self):
+        try:
+            self._record()
+        except Exception as exc:  # shown when the recording is stopped
+            self.error = exc
+
+    def _record(self, fps=30):
         import imageio.v2 as imageio
-        writer = imageio.get_writer(self.path, fps=fps, codec="libx264", quality=8, macro_block_size=2)
-        with mss.mss() as sct:
-            next_t = time.perf_counter()
-            while not self.stop_flag.is_set():
-                frame = np.asarray(sct.grab(self.box))[:, :, 2::-1]  # BGRA -> RGB
-                writer.append_data(frame)
-                next_t += 1 / fps
-                time.sleep(max(0, next_t - time.perf_counter()))
-        writer.close()
+        # A fast preset, because a slow computer has to keep up with the screen.
+        writer = imageio.get_writer(self.path, fps=fps, codec="libx264", quality=8, macro_block_size=2,
+                                    output_params=["-preset", "veryfast"])
+        try:
+            with mss.mss() as sct:
+                start, written = time.perf_counter(), 0
+                while not self.stop_flag.is_set():
+                    frame = np.asarray(sct.grab(self.box))[:, :, 2::-1]  # BGRA -> RGB
+                    # Repeat a frame when grabbing takes longer than 1/30 s, or the video would play too fast.
+                    due = max(written + 1, int((time.perf_counter() - start) * fps))
+                    while written < due and not (written and self.stop_flag.is_set()):
+                        writer.append_data(frame)
+                        written += 1
+                    time.sleep(max(0, start + written / fps - time.perf_counter()))
+        finally:
+            writer.close()
 
     def stop(self) -> Path:
         self.stop_flag.set()
         self.thread.join()
+        if self.error:
+            raise self.error
         return self.path
 
 
@@ -537,6 +599,12 @@ def to_pynput(sequence: str) -> str | None:
     return "+".join(parts)
 
 
+def is_safe_shortcut(sequence: str) -> bool:
+    """Plain typing must never trigger an action: needs Ctrl, Alt or Win, or a function key."""
+    *modifiers, key = sequence.split("+")
+    return any(m in ("Ctrl", "Alt", "Meta") for m in modifiers) or (key[:1] == "F" and key[1:].isdigit())
+
+
 class SettingsDialog(QDialog):
     """Lets the user record a key combination for each action."""
 
@@ -577,7 +645,7 @@ class SettingsDialog(QDialog):
             if seq and to_pynput(seq) is None:
                 QMessageBox.warning(self, "FloatShot", f"{seq} can't be used as a global shortcut.")
                 return
-            if seq and not any(m in seq for m in ("Ctrl", "Alt", "Meta")) and not seq.startswith("F"):
+            if seq and not is_safe_shortcut(seq):
                 QMessageBox.warning(self, "FloatShot", f"{seq} needs Ctrl, Alt or Win (or a function key).")
                 return
         for action, seq in chosen.items():
@@ -619,16 +687,23 @@ class FloatShotApp:
         menu.addAction("Settings…", self.show_settings)
         menu.addSeparator()
         menu.addAction(f"FloatShot {VERSION}").setEnabled(False)
-        menu.addAction("Quit FloatShot", app.quit)
+        menu.addAction("Quit FloatShot", self.quit)
         self.menu = menu
         self.tray.setContextMenu(menu)
         self.tray.show()
         self._update_recording_ui()
+        app.aboutToQuit.connect(self.stop_recording)  # an unfinished video can't be played
 
         # pynput's listener runs on its own thread; bounce presses to the Qt thread.
         self.bridge = HotkeyBridge()
         self.bridge.pressed.connect(self.perform)
         self.apply_shortcuts()
+
+    def quit(self):
+        # Shots refuse to be closed, and a window that refuses keeps Qt from quitting.
+        for shot in list(self.shots):
+            shot.delete()
+        self.app.quit()
 
     def perform(self, action: str):
         if action == "capture_region":
@@ -695,6 +770,8 @@ class FloatShotApp:
         shot.show()
 
     def start_recording(self, rect):
+        if self.recorder is not None:  # started by another shortcut while a region was being chosen
+            return
         try:
             self.recorder = Recorder(rect)
         except Exception as exc:
@@ -705,9 +782,13 @@ class FloatShotApp:
     def stop_recording(self):
         if self.recorder is None:
             return
-        path = self.recorder.stop()
-        self.recorder = None
+        recorder, self.recorder = self.recorder, None
         self._update_recording_ui()
+        try:
+            path = recorder.stop()
+        except Exception as exc:
+            QMessageBox.critical(None, "FloatShot", f"The recording failed: {exc}")
+            return
         self.tray.showMessage("FloatShot", f"Saved {path}")
 
     def toggle_open_at_login(self, enabled: bool):
